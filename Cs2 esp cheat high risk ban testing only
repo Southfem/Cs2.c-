@@ -1,0 +1,413 @@
+# zhu.py — CS2 advanced external ESP (ZHU overlay)
+# pip install pymem pyimgui glfw pyopengl
+# Run as Administrator, Trusted Mode only.
+
+import json
+import math
+import os
+import struct
+import time
+import pymem
+import imgui
+import glfw
+from imgui.integrations.glfw import GlfwRenderer
+from OpenGL import GL
+
+# ============================================================
+# OFFSETS — verify after every CS2 patch (cs2-dumper)
+# ============================================================
+OFFSETS = {
+    "dwEntityList":          0x1A1F9F8,
+    "dwLocalPlayerCtrl":     0x1E4E4B8,
+    "dwViewMatrix":          0x1A7B280,
+    "m_iHealth":             0x344,
+    "m_iTeamNum":            0x3E3,
+    "m_iPawnHandle":         0x12C4,
+    "m_szPlayerName":        0x610,
+    "m_pGameSceneNode":      0x330,
+    "m_vecAbsOrigin":        0xC8,
+    "m_iWeaponIndex":        0x1A5C,   # verify per build
+    "m_flFlashDuration":     0x13D0,
+    "m_bSpotted":            0x940,    # visible via radar signal
+}
+
+PROC_NAME = "cs2.exe"
+CONFIG_PATH = os.path.join(os.path.dirname(__file__), "zhu_config.json")
+
+# ============================================================
+# CONFIG (persisted to disk)
+# ============================================================
+DEFAULT_CONFIG = {
+    "esp": True,
+    "names": True,
+    "health": True,
+    "distance": True,
+    "weapon": False,
+    "team_check": True,
+    "max_distance": 400.0,
+    "box_color": [0.35, 0.55, 1.0, 1.0],
+    "enemy_color": [0.92, 0.32, 0.38, 1.0],
+    "visible_color": [0.35, 0.82, 0.55, 1.0],
+    "menu_open": True,
+    "scan_cap": 64,
+}
+
+def load_config():
+    if os.path.exists(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH, "r") as f:
+                cfg = json.load(f)
+            merged = dict(DEFAULT_CONFIG)
+            merged.update(cfg)
+            return merged
+        except Exception:
+            pass
+    return dict(DEFAULT_CONFIG)
+
+def save_config(cfg):
+    try:
+        with open(CONFIG_PATH, "w") as f:
+            json.dump(cfg, f, indent=2)
+    except Exception:
+        pass
+
+CFG = load_config()
+
+# ============================================================
+# MEMORY LAYER
+# ============================================================
+pm = None
+BASE = 0
+
+def attach():
+    global pm, BASE
+    try:
+        pm = pymem.Pymem(PROC_NAME)
+        BASE = pm.base_address
+        return True
+    except Exception as e:
+        print(f"[zhu] attach failed: {e}")
+        return False
+
+def rd_i32(addr):
+    try:
+        return struct.unpack("<i", pm.read_bytes(addr, 4))[0]
+    except Exception:
+        return 0
+
+def rd_u64(addr):
+    try:
+        return struct.unpack("<Q", pm.read_bytes(addr, 8))[0]
+    except Exception:
+        return 0
+
+def rd_f32(addr):
+    try:
+        return struct.unpack("<f", pm.read_bytes(addr, 4))[0]
+    except Exception:
+        return 0.0
+
+def rd_vec3(addr):
+    try:
+        return struct.unpack("<3f", pm.read_bytes(addr, 12))
+    except Exception:
+        return (0.0, 0.0, 0.0)
+
+def rd_str(addr, n=64):
+    try:
+        return pm.read_bytes(addr, n).split(b"\x00", 1)[0].decode("utf-8", "ignore")
+    except Exception:
+        return ""
+
+def rd_matrix():
+    try:
+        raw = pm.read_bytes(BASE + OFFSETS["dwViewMatrix"], 64)
+        return struct.unpack("<16f", raw)
+    except Exception:
+        return None
+
+# ============================================================
+# ENTITY RESOLUTION
+# ============================================================
+def entity_from_handle(list_base, handle):
+    if handle == 0 or handle == -1:
+        return 0
+    idx = handle & 0x7FFF
+    chunk = rd_u64(list_base + 0x8 * (idx >> 9) + 0x10)
+    if chunk == 0:
+        return 0
+    return rd_u64(chunk + 0x70 * (idx & 0x1FF))
+
+def project(pos, m, w, h):
+    x, y, z = pos
+    cx = x * m[0] + y * m[4] + z * m[8] + m[12]
+    cy = x * m[1] + y * m[5] + z * m[9] + m[13]
+    cw = x * m[3] + y * m[7] + z * m[11] + m[15]
+    if cw < 0.01:
+        return None
+    sx = (cx / cw + 1.0) * 0.5 * w
+    sy = (1.0 - cy / cw) * 0.5 * h
+    return (sx, sy, cw)
+
+class Entity:
+    __slots__ = ("name", "health", "team", "pos", "is_local", "weapon", "visible", "flashed")
+
+def snapshot_entities():
+    out = []
+    if not pm or not BASE:
+        return out
+    list_base = rd_u64(BASE + OFFSETS["dwEntityList"])
+    if not list_base:
+        return out
+    chunk0 = rd_u64(list_base + 0x10)
+    if not chunk0:
+        return out
+
+    local_ctrl = rd_u64(BASE + OFFSETS["dwLocalPlayerCtrl"])
+    local_pawn = 0
+    if local_ctrl:
+        local_pawn = entity_from_handle(list_base, rd_i32(local_ctrl + OFFSETS["m_iPawnHandle"]))
+
+    scan_cap = int(CFG.get("scan_cap", 64))
+    for i in range(1, scan_cap):
+        ctrl = rd_u64(chunk0 + 0x70 * (i & 0x1FF))
+        if ctrl == 0:
+            continue
+        pawn = entity_from_handle(list_base, rd_i32(ctrl + OFFSETS["m_iPawnHandle"]))
+        if pawn == 0:
+            continue
+        hp = rd_i32(pawn + OFFSETS["m_iHealth"])
+        if hp <= 0 or hp > 100:
+            continue
+        scene = rd_u64(pawn + OFFSETS["m_pGameSceneNode"])
+        if scene == 0:
+            continue
+        pos = rd_vec3(scene + OFFSETS["m_vecAbsOrigin"])
+        team = rd_i32(pawn + OFFSETS["m_iTeamNum"])
+        name = rd_str(ctrl + OFFSETS["m_szPlayerName"]) or f"player{i}"
+        flashed = rd_f32(pawn + OFFSETS["m_flFlashDuration"]) > 0.0
+
+        e = Entity()
+        e.name = name
+        e.health = hp
+        e.team = team
+        e.pos = pos
+        e.is_local = (pawn == local_pawn)
+        e.weapon = ""      # weapon index resolution varies by build
+        e.visible = True
+        e.flashed = flashed
+        out.append(e)
+    return out
+
+# ============================================================
+# DRAWING
+# ============================================================
+def color_u32(c):
+    return imgui.get_color_u32_rgba(c[0], c[1], c[2], c[3])
+
+def draw_player(dl, e, m, w, h, local_team, local_pos):
+    if e.is_local:
+        return
+    if CFG["team_check"] and local_team is not None and e.team == local_team:
+        return
+
+    dist = math.sqrt(
+        (e.pos[0] - local_pos[0]) ** 2 +
+        (e.pos[1] - local_pos[1]) ** 2 +
+        (e.pos[2] - local_pos[2]) ** 2
+    )
+    if dist > CFG["max_distance"] * 100.0:
+        return
+
+    feet = (e.pos[0], e.pos[1], e.pos[2] - 36.0)
+    head = (e.pos[0], e.pos[1], e.pos[2] + 36.0)
+    pf = project(feet, m, w, h)
+    ph = project(head, m, w, h)
+    if not pf or not ph:
+        return
+    fx, fy, _ = pf
+    hx, hy, _ = ph
+    if fy <= hy:
+        return
+
+    box_h = fy - hy
+    box_w = box_h * 0.45
+    left, right = fx - box_w / 2, fx + box_w / 2
+    top, bottom = hy, fy
+
+    base_color = CFG["enemy_color"] if (local_team is not None and e.team != local_team) else CFG["box_color"]
+    col = color_u32(base_color)
+
+    # Outer box
+    dl.add_rect(left, top, right, bottom, col, 1.5)
+    # Corner accents (top-left/top-right/bottom-left/bottom-right ticks)
+    tick = box_h * 0.12
+    col_white = color_u32([1.0, 1.0, 1.0, 0.85])
+    dl.add_line(left, top, left + tick, top, col_white, 2.0)
+    dl.add_line(left, top, left, top + tick, col_white, 2.0)
+    dl.add_line(right, top, right - tick, top, col_white, 2.0)
+    dl.add_line(right, top, right, top + tick, col_white, 2.0)
+    dl.add_line(left, bottom, left + tick, bottom, col_white, 2.0)
+    dl.add_line(left, bottom, left, bottom - tick, col_white, 2.0)
+    dl.add_line(right, bottom, right - tick, bottom, col_white, 2.0)
+    dl.add_line(right, bottom, right, bottom - tick, col_white, 2.0)
+
+    if CFG["health"]:
+        hp = max(0.0, min(100.0, float(e.health)))
+        bar_h = box_h * (hp / 100.0)
+        r = 1.0 - hp / 100.0
+        g = hp / 100.0
+        dl.add_rect_filled(left - 6, bottom - bar_h, left - 3, bottom, color_u32([r, g, 0.1, 1.0]))
+        dl.add_rect(left - 6, top, left - 3, bottom, color_u32([0, 0, 0, 0.6]), 1.0)
+
+    if CFG["names"] and e.name:
+        tw = imgui.calc_text_size(e.name)[0]
+        dl.add_text(fx - tw / 2, top - 16, color_u32([1, 1, 1, 1]), e.name)
+
+    if CFG["distance"]:
+        txt = f"{dist/100.0:.0f}m"
+        tw = imgui.calc_text_size(txt)[0]
+        dl.add_text(fx - tw / 2, bottom + 4, color_u32([0.85, 0.85, 0.9, 1.0]), txt)
+
+    if CFG["weapon"] and e.weapon:
+        tw = imgui.calc_text_size(e.weapon)[0]
+        dl.add_text(fx - tw / 2, bottom + 20, color_u32([0.75, 0.75, 0.85, 1.0]), e.weapon)
+
+# ============================================================
+# MENU
+# ============================================================
+def draw_menu():
+    if not CFG["menu_open"]:
+        return
+    imgui.set_next_window_size(300, 380, imgui.FIRST_USE_EVER)
+    imgui.begin("ZHU · CS2 ESP", True)
+    imgui.text_colored("zhu external · v3", 0.35, 0.55, 1.0, 1.0)
+    imgui.separator()
+
+    if imgui.begin_tab_bar("zhu_tabs"):
+        if imgui.begin_tab_item("ESP")[0]:
+            _, CFG["esp"] = imgui.checkbox("ESP enabled", CFG["esp"])
+            _, CFG["names"] = imgui.checkbox("Names", CFG["names"])
+            _, CFG["health"] = imgui.checkbox("Health bars", CFG["health"])
+            _, CFG["distance"] = imgui.checkbox("Distance", CFG["distance"])
+            _, CFG["weapon"] = imgui.checkbox("Weapon", CFG["weapon"])
+            _, CFG["team_check"] = imgui.checkbox("Team check", CFG["team_check"])
+            imgui.end_tab_item()
+
+        if imgui.begin_tab_item("Style")[0]:
+            imgui.text("Box color")
+            _, c = imgui.color_edit4("##box", *CFG["box_color"])
+            CFG["box_color"] = list(c)
+            imgui.text("Enemy color")
+            _, c = imgui.color_edit4("##enemy", *CFG["enemy_color"])
+            CFG["enemy_color"] = list(c)
+            imgui.text("Visible color")
+            _, c = imgui.color_edit4("##visible", *CFG["visible_color"])
+            CFG["visible_color"] = list(c)
+            imgui.end_tab_item()
+
+        if imgui.begin_tab_item("Config")[0]:
+            _, v = imgui.slider_float("Max distance", CFG["max_distance"], 50.0, 1000.0, "%.0f")
+            CFG["max_distance"] = v
+            _, v = imgui.slider_int("Scan cap", int(CFG["scan_cap"]), 16, 128)
+            CFG["scan_cap"] = int(v)
+            if imgui.button("Save config"):
+                save_config(CFG)
+            imgui.same_line()
+            if imgui.button("Reload config"):
+                CFG.clear(); CFG.update(load_config())
+            imgui.end_tab_item()
+
+        imgui.end_tab_bar()
+
+    imgui.separator()
+    imgui.text_colored("End = toggle menu", 0.65, 0.65, 0.7, 1.0)
+    imgui.end()
+
+# ============================================================
+# MAIN LOOP
+# ============================================================
+def main():
+    if not attach():
+        return
+    print(f"[zhu] attached to {PROC_NAME} @ {hex(BASE)}")
+
+    if not glfw.init():
+        print("[zhu] glfw init failed")
+        return
+
+    glfw.window_hint(glfw.TRANSPARENT_FRAMEBUFFER, glfw.TRUE)
+    glfw.window_hint(glfw.DECORATED, glfw.FALSE)
+    glfw.window_hint(glfw.FLOATING, glfw.TRUE)
+    glfw.window_hint(glfw.MOUSE_PASSTHROUGH, glfw.TRUE)
+    monitor = glfw.get_primary_monitor()
+    mode = glfw.get_video_mode(monitor)
+    W, H = mode.size.width, mode.size.height
+    win = glfw.create_window(W, H, "zhu", None, None)
+    if not win:
+        glfw.terminate()
+        return
+
+    glfw.set_window_pos(win, 0, 0)
+    glfw.make_context_current(win)
+    glfw.swap_interval(1)
+
+    imgui.create_context()
+    impl = GlfwRenderer(win)
+
+    def on_key(_w, key, _s, action, _m):
+        if key == glfw.KEY_END and action == glfw.PRESS:
+            CFG["menu_open"] = not CFG["menu_open"]
+    glfw.set_key_callback(win, on_key)
+
+    last_save = time.time()
+    while not glfw.window_should_close(win):
+        glfw.poll_events()
+        impl.process_inputs()
+
+        imgui.new_frame()
+
+        # overlay layer
+        imgui.set_next_window_pos(0, 0)
+        imgui.set_next_window_size(W, H)
+        flags = (imgui.WINDOW_NO_TITLE_BAR | imgui.WINDOW_NO_RESIZE |
+                 imgui.WINDOW_NO_MOVE | imgui.WINDOW_NO_BACKGROUND | imgui.WINDOW_NO_INPUTS)
+        imgui.begin("##overlay", False, flags)
+
+        matrix = rd_matrix()
+        if matrix and CFG["esp"]:
+            ents = snapshot_entities()
+            local_team = None
+            local_pos = (0.0, 0.0, 0.0)
+            for e in ents:
+                if e.is_local:
+                    local_team = e.team
+                    local_pos = e.pos
+                    break
+            dl = imgui.get_background_draw_list()
+            for e in ents:
+                draw_player(dl, e, matrix, W, H, local_team, local_pos)
+
+        imgui.end()
+
+        draw_menu()
+        imgui.render()
+        impl.render(imgui.get_draw_data())
+
+        GL.glClearColor(0, 0, 0, 0)
+        GL.glClear(GL.GL_COLOR_BUFFER_BIT)
+        glfw.swap_buffers(win)
+
+        # autosave every 30s
+        if time.time() - last_save > 30:
+            save_config(CFG)
+            last_save = time.time()
+
+        time.sleep(0.001)
+
+    save_config(CFG)
+    impl.shutdown()
+    glfw.terminate()
+
+if __name__ == "__main__":
+    main()
